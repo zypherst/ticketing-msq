@@ -1,0 +1,417 @@
+services:
+  # ==========================================
+  # LAYER 1: CACHE & BOUNCER
+  # ==========================================
+  redis-bouncer:
+    image: valkey/valkey:alpine
+    container_name: ticket_valkey_bouncer
+    environment:
+      - TZ=Asia/Bangkok
+    ports:
+      - "6379:6379"
+    networks:
+      - ticket_net
+    # เปลี่ยนคำสั่งจาก redis-server เป็น valkey-server
+    command: ["valkey-server", "--requirepass", "redis_password"]
+    restart: unless-stopped
+  # ==========================================
+  # LAYER 2: DATABASE (POSTGRESQL + PGPOOL + HAPROXY)
+  # ==========================================
+  postgres-master:
+    image: bitnamilegacy/postgresql:17.6.0-debian-12-r4
+    container_name: ticket_pg_master
+    environment:
+      - TZ=Asia/Bangkok
+      - POSTGRESQL_POSTGRES_PASSWORD=postgres_superuser_pass
+      - POSTGRESQL_REPLICATION_MODE=master
+      - POSTGRESQL_REPLICATION_USER=repl_user
+      - POSTGRESQL_REPLICATION_PASSWORD=repl_password
+      - POSTGRESQL_USERNAME=ticket_user
+      - POSTGRESQL_PASSWORD=ticket_password
+      - POSTGRESQL_DATABASE=movie_ticket_db
+      # เพิ่ม wal_level=logical สำหรับ Sequin CDC
+      - POSTGRESQL_EXTRA_FLAGS=-c max_connections=1000 -c wal_level=logical
+    volumes:
+      - pg_master_data:/bitnami/postgresql
+      - ./db-init:/docker-entrypoint-initdb.d
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  postgres-replica:
+    image: bitnamilegacy/postgresql:17.6.0-debian-12-r4
+    container_name: ticket_pg_replica
+    depends_on:
+      - postgres-master
+    environment:
+      - TZ=Asia/Bangkok
+      - POSTGRESQL_POSTGRES_PASSWORD=postgres_superuser_pass
+      - POSTGRESQL_REPLICATION_MODE=slave
+      - POSTGRESQL_REPLICATION_USER=repl_user
+      - POSTGRESQL_REPLICATION_PASSWORD=repl_password
+      - POSTGRESQL_MASTER_HOST=postgres-master
+      - POSTGRESQL_USERNAME=ticket_user
+      - POSTGRESQL_PASSWORD=ticket_password
+      - POSTGRESQL_DATABASE=movie_ticket_db
+      - POSTGRESQL_EXTRA_FLAGS=-c max_connections=1000
+    volumes:
+      - pg_replica_data:/bitnami/postgresql
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  pgpool1:
+    image: bitnamilegacy/pgpool:latest
+    container_name: ticket_pgpool_1
+    depends_on:
+      - postgres-master
+      - postgres-replica
+    environment:
+      - TZ=Asia/Bangkok
+      - PGPOOL_BACKEND_NODES=0:postgres-master:5432,1:postgres-replica:5432
+      - PGPOOL_SR_CHECK_USER=postgres
+      - PGPOOL_SR_CHECK_PASSWORD=postgres_superuser_pass
+      - PGPOOL_ENABLE_LOAD_BALANCING=yes
+      - PGPOOL_POSTGRES_USERNAME=ticket_user
+      - PGPOOL_POSTGRES_PASSWORD=ticket_password
+      # แยกชื่อ User และ Password ออกจากกัน
+      - PGPOOL_POSTGRES_CUSTOM_USERS=postgres
+      - PGPOOL_POSTGRES_CUSTOM_PASSWORDS=postgres_superuser_pass
+      - PGPOOL_ADMIN_USERNAME=admin
+      - PGPOOL_ADMIN_PASSWORD=adminpassword
+      - PGPOOL_NUM_INIT_CHILDREN=100
+      - PGPOOL_MAX_POOL=1
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  pgpool2:
+    image: bitnamilegacy/pgpool:latest
+    container_name: ticket_pgpool_2
+    depends_on:
+      - postgres-master
+      - postgres-replica
+    environment:
+      - TZ=Asia/Bangkok
+      - PGPOOL_BACKEND_NODES=0:postgres-master:5432,1:postgres-replica:5432
+      - PGPOOL_SR_CHECK_USER=postgres
+      - PGPOOL_SR_CHECK_PASSWORD=postgres_superuser_pass
+      - PGPOOL_ENABLE_LOAD_BALANCING=yes
+      - PGPOOL_POSTGRES_USERNAME=ticket_user
+      - PGPOOL_POSTGRES_PASSWORD=ticket_password
+      # แยกชื่อ User และ Password ออกจากกัน
+      - PGPOOL_POSTGRES_CUSTOM_USERS=postgres
+      - PGPOOL_POSTGRES_CUSTOM_PASSWORDS=postgres_superuser_pass
+      - PGPOOL_ADMIN_USERNAME=admin
+      - PGPOOL_ADMIN_PASSWORD=adminpassword
+      - PGPOOL_NUM_INIT_CHILDREN=100
+      - PGPOOL_MAX_POOL=1
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  haproxy-pgpool:
+    image: haproxy:alpine
+    container_name: ticket_haproxy_pgpool
+    environment:
+      - TZ=Asia/Bangkok
+    depends_on:
+      - pgpool1
+      - pgpool2
+    ports:
+      - "9999:9999"
+    volumes:
+      - ./haproxy-pgpool.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  # ==========================================
+  # LAYER 3: CDC (SEQUIN + REDIS)
+  # ==========================================
+  redis-sequin:
+    image: valkey/valkey:alpine
+    container_name: ticket_valkey_sequin
+    environment:
+      - TZ=Asia/Bangkok
+    ports:
+      - "6380:6379" # Map port นอกเป็น 6380 เพื่อไม่ให้ชนกับ Bouncer
+    networks:
+      - ticket_net
+    command: ["valkey-server"] # Sequin มักจะใช้ Redis แบบไม่มี Password รัน State
+    restart: unless-stopped
+
+  sequin:
+    image: sequin/sequin:latest
+    container_name: ticket_sequin
+    depends_on:
+      - postgres-master
+      - redis-sequin
+      - haproxy-nats
+    environment:
+      - TZ=Asia/Bangkok
+      # ตั้งค่า Database สำหรับเก็บ Metadata ของ Sequin
+      - PG_HOSTNAME=postgres-master
+      - PG_PORT=5432
+      - PG_DATABASE=movie_ticket_db
+      - PG_USERNAME=postgres 
+      - PG_PASSWORD=postgres_superuser_pass
+      - SECRET_KEY_BASE=super_secret_key_base_for_local_ticketing_cqrs_poc_1234567890_abcdef
+      - VAULT_KEY=pGOv8qX+L8yQ3j5Vz7rK2b4m9H1nW6xY/C0eA+FvJtE=
+      - REDIS_URL=redis://redis-sequin:6379
+    ports:
+      - "7376:7376"
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  # ==========================================
+  # LAYER 4: EVENT STREAMING (NATS CLUSTER)
+  # ==========================================
+  nats1:
+    image: nats:2.10-alpine
+    container_name: ticket_nats_1
+    environment:
+      - TZ=Asia/Bangkok
+    command: 
+      - "-js"
+      - "--cluster_name"
+      - "TICKET_CLUSTER"
+      - "--server_name"
+      - "nats1"
+      - "--cluster"
+      - "nats://0.0.0.0:6222"
+      - "--routes"
+      - "nats://nats1:6222,nats://nats2:6222,nats://nats3:6222"
+      - "--http_port"
+      - "8222"
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  nats2:
+    image: nats:2.10-alpine
+    container_name: ticket_nats_2
+    environment:
+      - TZ=Asia/Bangkok
+    command: 
+      - "-js"
+      - "--cluster_name"
+      - "TICKET_CLUSTER"
+      - "--server_name"
+      - "nats2"
+      - "--cluster"
+      - "nats://0.0.0.0:6222"
+      - "--routes"
+      - "nats://nats1:6222,nats://nats2:6222,nats://nats3:6222"
+      - "--http_port"
+      - "8222"
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  nats3:
+    image: nats:2.10-alpine
+    container_name: ticket_nats_3
+    environment:
+      - TZ=Asia/Bangkok
+    command: 
+      - "-js"
+      - "--cluster_name"
+      - "TICKET_CLUSTER"
+      - "--server_name"
+      - "nats3"
+      - "--cluster"
+      - "nats://0.0.0.0:6222"
+      - "--routes"
+      - "nats://nats1:6222,nats://nats2:6222,nats://nats3:6222"
+      - "--http_port"
+      - "8222"
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  haproxy-nats:
+    image: haproxy:alpine
+    container_name: ticket_haproxy_nats
+    environment:
+      - TZ=Asia/Bangkok
+    depends_on:
+      - nats1
+      - nats2
+      - nats3
+    ports:
+      - "4222:4222"
+    volumes:
+      - ./haproxy-nats.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  nats-box:
+    image: natsio/nats-box:latest
+    container_name: ticket_nats_box
+    environment:
+      - TZ=Asia/Bangkok
+    command: sleep infinity
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  nats-nui:
+    image: ghcr.io/nats-nui/nui:latest
+    container_name: ticket_nats_nui
+    environment:
+      - TZ=Asia/Bangkok
+      - PORT=31311
+    ports:
+      - "31311:31311"
+    volumes:
+      - nui_data:/db
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  # ==========================================
+  # LAYER 5: CACHE-WORKERS
+  # ==========================================
+  cache-worker:
+    build: 
+      context: ./cache-worker
+      dockerfile: Dockerfile
+    container_name: ticket_cache_worker
+    environment:
+      - TZ=Asia/Bangkok
+      - VALKEY_ADDR=redis-bouncer:6379 
+      - VALKEY_PASS=redis_password
+      - NATS_URL=nats://haproxy-nats:4222
+      - DB_CONN=postgres://postgres:postgres_superuser_pass@postgres-master:5432/movie_ticket_db?sslmode=disable
+    ports:
+      - "8888:8080"
+    depends_on:
+      - haproxy-nats
+      - redis-bouncer
+      - postgres-master
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  # ==========================================
+  # Layer 6: API-Ticket
+  # ==========================================
+  api-ticket:
+    build:
+      context: ./api-ticket
+      dockerfile: Dockerfile
+    #container_name: api_ticket
+    environment:
+      - TZ=Asia/Bangkok
+      - VALKEY_CONN=redis-bouncer:6379,password=redis_password
+      - DB_CONN=Host=postgres-master;Port=5432;Username=postgres;Password=postgres_superuser_pass;Database=movie_ticket_db;Multiplexing=true
+    depends_on:
+      - redis-bouncer
+      - postgres-master
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  # ==========================================
+  # Layer 7: API-Payment
+  # ==========================================
+  api-payment:
+    build:
+      context: ./api-payment
+      dockerfile: Dockerfile
+    #container_name: api_payment
+    environment:
+      - TZ=Asia/Bangkok
+      - DB_CONN=Host=postgres-master;Port=5432;Username=postgres;Password=postgres_superuser_pass;Database=movie_ticket_db;Multiplexing=true
+    depends_on:
+      - postgres-master
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  # ==========================================
+  # LAYER 8: API-WORKER
+  # ==========================================
+  api-worker:
+    build:
+      context: ./api-worker
+      dockerfile: Dockerfile
+    #container_name: api_worker
+    environment:
+      - TZ=Asia/Bangkok
+      - VALKEY_CONN=redis-bouncer:6379,password=redis_password
+      - DB_CONN=Host=postgres-master;Port=5432;Username=postgres;Password=postgres_superuser_pass;Database=movie_ticket_db;Multiplexing=true
+      - NATS_URL=nats://haproxy-nats:4222
+    depends_on:
+      - haproxy-nats
+      - postgres-master
+      - redis-bouncer
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  # ==========================================
+  # LAYER 8: Timeout-WORKER
+  # ==========================================
+  timeout-worker:
+    build:
+      context: ./timeout-worker
+      dockerfile: Dockerfile
+    container_name: ticket_timeout_worker
+    environment:
+      - TZ=Asia/Bangkok
+      - VALKEY_CONN=redis-bouncer:6379,password=redis_password
+      - DB_CONN=Host=postgres-master;Port=5432;Username=postgres;Password=postgres_superuser_pass;Database=movie_ticket_db;Multiplexing=true
+    depends_on:
+      - postgres-master
+      - redis-bouncer
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  # ==========================================
+  # LAYER 9: FRONTEND
+  # ==========================================
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    #container_name: ticket_frontend
+    networks:
+      - ticket_net
+    restart: unless-stopped
+
+  # ==========================================
+  # LAYER 10: HAproxy (Ingress)
+  # ==========================================
+  haproxy:
+    image: haproxy:alpine
+    container_name: ticket_haproxy
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "80:80" # 👈 เปิดพอร์ต 80 ให้โลกภายนอกเข้าผ่านตัวนี้ตัวเดียว!
+    networks:
+      - ticket_net
+    depends_on:
+      - api-ticket
+      - api-payment
+      - frontend
+
+# ==========================================
+# Network
+# ==========================================
+networks:
+  ticket_net:
+    driver: bridge
+
+# ==========================================
+# Storage
+# ==========================================
+volumes:
+  pg_master_data:
+  pg_replica_data:
+  nui_data:
